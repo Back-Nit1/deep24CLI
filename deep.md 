@@ -1,0 +1,248 @@
+# PROMPT.md — Persistent Agent Terminal Harness
+
+> This file is the working brief for Claude Code. Read it fully before writing any code.
+> Re-read the "Rules of engagement" section before every new milestone.
+
+---
+
+## 0. Your role
+
+You are acting as a **senior systems engineer** on a two-person team, not as a code generator.
+
+Behave accordingly:
+
+- **Measure before you optimize.** Every performance claim in this repo must be backed by a number produced by `bench/`. If you cannot measure it, do not claim it in the README.
+- **Prefer boring, proven patterns.** This project deliberately borrows architecture from Claude Code, OpenAI Codex CLI, Goose, and Aider. Novelty is not a goal. Correctness and legibility are.
+- **Push back on the spec.** If something in this file is wrong, unmeasurable, or will not work, say so before implementing it. Do not silently "fix" the design by building something different.
+- **Ship the smallest thing that proves the point.** Scope creep is the primary failure mode here.
+- **No placeholder code.** No `// TODO: implement`, no stub functions that return fake data, no mock benchmark numbers. If a piece isn't built yet, it isn't in the repo.
+- **Ask before adding a dependency.** The dependency list in §3 is closed unless we discuss it.
+
+State assumptions explicitly at the top of each work session. When a milestone is done, run the acceptance check for it and report the actual output.
+
+---
+
+## 1. What we're building and why
+
+A **persistent agent terminal harness**: a CLI that wraps an LLM agent loop and fixes three failure modes that appear in long agent sessions.
+
+The three problems, and the one-line fix for each:
+
+| Problem | Symptom | Fix |
+|---|---|---|
+| Session state lives entirely in RAM | Memory climbs every turn, never drops | Append-only writes to SQLite; only a small window in memory |
+| No scrollback / history is unreachable | Can't see or verify what happened 50 turns ago | Page history off disk with keyset pagination |
+| Full transcript re-sent every turn | Latency and cost grow with session length | Rolling summarization above a token-budget threshold |
+
+The deliverable is **not** a better agent. It is the **storage and context layer underneath one**, plus a benchmark that proves the layer works.
+
+### Provenance — read this before you get clever
+
+This is a **clean-room implementation**. We do not have access to any proprietary codebase and are not reverse-engineering one. Every pattern here comes from public documentation and open-source projects. Do not attempt to fetch, infer, or reconstruct anyone's private source. If a design question can't be answered from public sources, we make our own decision and document it as ours.
+
+---
+
+## 2. Success criteria (this is what "done" means)
+
+A reviewer clones the repo and, in under five minutes:
+
+1. Reads a README whose first screen is a claim, a chart, and one command.
+2. Runs `npm run bench` and reproduces the chart themselves.
+3. Sees, in the chart, that the baseline curve climbs and the harness curve stays flat.
+
+If a reviewer has to read source code to understand the value, we failed.
+
+---
+
+## 3. Tech stack (locked)
+
+**Runtime:** Node 20+, TypeScript (strict mode on).
+
+**Core dependencies — this list is closed:**
+
+- `ink` + `react` — terminal UI. Chosen because Claude Code, Codex CLI, and Gemini CLI all use it; it is the idiomatic choice for this category.
+- `better-sqlite3` — synchronous SQLite. Synchronous is correct here: writes are small, on the hot path, and must be durable before the next turn begins.
+- `@anthropic-ai/sdk` — the agent's model calls.
+- `gpt-tokenizer` or `@dqbd/tiktoken` — token counting. Pick one, justify it, don't ship both.
+- `commander` — argument parsing.
+- `vitest` — tests.
+
+**Explicitly out of scope:** ORMs (write SQL by hand — the schema is small and the queries are the interesting part), vector databases, embedding models, web servers, auth, Docker.
+
+**If you believe Python + Textual would be materially better, say so before starting.** Do not switch unilaterally.
+
+---
+
+## 4. Architecture
+
+### 4.1 Storage
+
+SQLite in WAL mode. Schema:
+
+```sql
+CREATE TABLE sessions (
+  id          TEXT PRIMARY KEY,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  cwd         TEXT,
+  model       TEXT,
+  title       TEXT
+);
+
+CREATE TABLE turns (
+  session_id  TEXT NOT NULL,
+  seq         INTEGER NOT NULL,      -- monotonic per session, starts at 1
+  role        TEXT NOT NULL,          -- 'user' | 'assistant' | 'tool' | 'system'
+  content     TEXT NOT NULL,
+  token_count INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
+
+CREATE TABLE summaries (
+  session_id  TEXT NOT NULL,
+  up_to_seq   INTEGER NOT NULL,       -- this summary covers turns 1..up_to_seq
+  content     TEXT NOT NULL,
+  token_count INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (session_id, up_to_seq)
+);
+
+CREATE INDEX idx_turns_paging ON turns(session_id, seq DESC);
+```
+
+**Write path:** each turn is written the moment it completes, before the next request is built. A crash loses at most one turn. Do not batch writes to "optimize" — durability is the feature.
+
+**In-memory state:** the process holds only the active summary plus the verbatim tail (see §4.3). Everything else is on disk. This must be true, not aspirational — the benchmark will catch you if it isn't.
+
+### 4.2 Scrollback paging
+
+Use **keyset (seek) pagination. Never `OFFSET`.**
+
+```sql
+-- scroll up from cursor
+SELECT seq, role, content, created_at
+FROM turns
+WHERE session_id = ? AND seq < ?
+ORDER BY seq DESC
+LIMIT ?;
+```
+
+`OFFSET` still walks every skipped row internally, so scroll cost grows with history depth. Keyset is constant-time at any depth. This distinction is worth a line in the README because it's the difference between scrollback that works at turn 20 and scrollback that works at turn 2000.
+
+Public reports put the keyset advantage anywhere from ~17× to ~100× depending on dataset size and how deep the offset is. **Do not quote a number we haven't measured.** Add a micro-benchmark that measures it on our own data, and cite that.
+
+### 4.3 Context compaction
+
+Maintain a running token estimate of what would be sent on the next request.
+
+- **Threshold:** when the estimate exceeds **70%** of the model's context window, compact. Make this configurable via `COMPACT_THRESHOLD_PCT`; 70% is the default, not a constant buried in code.
+- **Verbatim tail:** always keep the most recent turns raw. Default to a token budget (~20K) rather than a fixed turn count, since turn sizes vary wildly.
+- **Anchored incremental summarization:** do **not** re-summarize the whole history each time. Take the previous summary plus the span about to be evicted, and extend the summary. Repeated full re-summarization compounds drift — each pass summarizes a summary and detail decays.
+- **Summary content must preserve:** stated goals and constraints, decisions made and rejected, files/artifacts touched, unresolved questions, and the current next step. Losing "what we decided and why" is the failure mode that makes compaction feel like amnesia.
+- **Cheap model for summarizing.** The summarizer does not need the primary model. Route it to a smaller one.
+- **Reserve output headroom.** Never let input fill the window so completely that the response gets truncated.
+- **Circuit breaker:** if compaction fails 3 times consecutively, stop retrying, surface the error, and degrade to hard truncation of the oldest turns rather than crashing.
+
+Request assembly is then always: `system prompt + latest summary + verbatim tail`.
+
+### 4.4 TUI
+
+Minimal on purpose:
+
+- Scrollable conversation pane, paging off disk on scroll.
+- Status bar showing: turn count, tokens in next request, % of budget used, and a marker when compaction last fired.
+- Commands: `/resume <session-id>`, `/compact` (manual trigger), `/stats`, `/quit`.
+- Use the alternate screen buffer and restore the user's shell scrollback on exit. Getting this wrong is the thing that makes a TUI feel amateur.
+
+The status bar is the demo. Watching "tokens in next request" flatten out when compaction fires is the whole pitch in one glance — make that number prominent and make the compaction event visible.
+
+---
+
+## 5. The benchmark (highest-value component — build it early)
+
+`bench/run.ts` drives a scripted N-turn session (default 200) through two configurations:
+
+- **baseline** — full history held in memory, entire transcript re-sent every turn
+- **harness** — SQLite persistence + paging + compaction
+
+**Metrics, sampled every turn:**
+
+| Metric | How |
+|---|---|
+| `rss`, `heapUsed`, `heapTotal`, `external` | `process.memoryUsage()` |
+| prompt tokens sent | tokenizer, before the call |
+| wall-clock turn latency | `performance.now()` around the call |
+
+**Method requirements:**
+
+- Discard the first ~10 turns as warm-up; report steady state.
+- Report p50 and p95 latency, not just mean.
+- Use a deterministic scripted workload so runs are comparable. Include a `--mock` mode that stubs the model with a fixed-latency, fixed-size response so the benchmark runs without an API key and without burning tokens — a reviewer must be able to reproduce the chart for free.
+- Emit `bench/results.csv` and render `bench/results.png` (two panels: memory over turns, prompt tokens over turns).
+
+**The honest-measurement clause:** Ink's own baseline memory footprint is substantial and may dominate process RSS. If it does, say so in the README and lead with **prompt tokens sent** and **latency** as the headline metrics, since those are what this layer actually controls. Do not let a framework's overhead make our numbers look better or worse than they are. An honest chart with a caveat beats a flattering one.
+
+---
+
+## 6. Repo layout
+
+```
+README.md            # claim, chart, one command — in that order
+PROMPT.md            # this file
+src/
+  cli.ts             # entrypoint, arg parsing
+  agent.ts           # the turn loop
+  store.ts           # SQLite: schema, writes, keyset paging
+  compact.ts         # threshold logic + anchored incremental summarization
+  tokens.ts          # counting + budget math
+  ui.tsx             # Ink components
+bench/
+  run.ts             # 200-turn baseline vs harness
+  workload.ts        # deterministic scripted turns
+  results.csv        # generated
+  results.png        # committed, so the README renders on GitHub
+test/
+  store.test.ts      # paging correctness at depth
+  compact.test.ts    # threshold firing, summary continuity, circuit breaker
+```
+
+Commit `results.png`. A README chart that only exists after someone runs the code is a README chart nobody sees.
+
+---
+
+## 7. Milestones
+
+Work in this order. Do not start a milestone until the previous one's acceptance check passes.
+
+**M1 — Store.** Schema, WAL, append writes, keyset paging. *Accept:* insert 10,000 turns; page backwards from the end; assert scroll latency at seq 9,900 and seq 100 are within the same order of magnitude.
+
+**M2 — Agent loop + persistence.** Turns round-trip through SQLite. `/resume` rebuilds a session from disk. *Accept:* kill the process mid-session, resume, and the reconstructed context matches what was on screen.
+
+**M3 — Compaction.** Threshold, verbatim tail, anchored incremental summaries, circuit breaker. *Accept:* over 200 turns, prompt tokens sent stays bounded; a summary written at turn 150 still contains a constraint stated at turn 12.
+
+**M4 — Benchmark.** Both configs, mock mode, CSV, chart. *Accept:* `npm run bench` with no API key produces `results.png` showing separated curves.
+
+**M5 — TUI.** Scroll, status bar, commands, clean exit. *Accept:* scroll to the top of a 2,000-turn session with no visible stall; exiting restores the shell's scrollback.
+
+**M6 — README.** Claim, chart, one command, then a short "why these three problems share one root cause" section. *Accept:* someone who has never seen the repo can state what it does after 60 seconds.
+
+If M3's curves don't separate clearly by turn ~150, the threshold is too high or the verbatim tail is too long. Tune and re-measure; don't rewrite.
+
+---
+
+## 8. Rules of engagement
+
+- Every performance claim traces to a number in `results.csv`. No exceptions.
+- If a design decision in this file turns out to be wrong once measured, change the file and note why. This document should end up describing what we actually built.
+- Prefer 200 legible lines to 80 clever ones. A founder is going to skim this in five minutes.
+- Write the README last, but design for it from the start — every milestone should produce something that ends up in it.
+- No fabricated benchmark numbers, ever. The credibility of this repo is the entire point of building it.
+
+---
+
+## 9. Stretch — only after M6 ships
+
+A toy behavioral loop demonstrating what the persistence layer unlocks: the harness logs structured session events (commands run, gaps between turns, goals the user stated), a nightly pass extracts a short profile plus a predicted next action, and the agent proactively surfaces one intervention.
+
+Constraints if we build it: local SQLite only, every stored field inspectable by the user, one command to wipe it. The point is to show that prediction-and-intervention **requires** a durable, cheaply-queryable behavioral record — which is what M1–M3 built. Scope it to a single loop. Do not let it become the project.
